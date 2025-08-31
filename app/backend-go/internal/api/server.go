@@ -12,14 +12,16 @@ import (
 )
 
 type Server struct {
-	cfg config.FarmConfig
-	clk clock.Clock
-	eng compute.Engine
-	mux *http.ServeMux
+	cfg       config.FarmConfig
+	clk       clock.Clock
+	eng       compute.Engine
+	safety    clock.Safety
+	mux       *http.ServeMux
+	mediaPath string
 }
 
-func NewServer(cfg config.FarmConfig, clk clock.Clock, eng compute.Engine) *Server {
-	s := &Server{cfg: cfg, clk: clk, eng: eng, mux: http.NewServeMux()}
+func NewServer(cfg config.FarmConfig, clk clock.Clock, eng compute.Engine, safety clock.Safety, mediaPath string) *Server {
+	s := &Server{cfg: cfg, clk: clk, eng: eng, safety: safety, mux: http.NewServeMux(), mediaPath: mediaPath}
 	s.routes()
 	return s
 }
@@ -32,22 +34,37 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/health", s.handleHealth)
 	s.mux.HandleFunc("/api/config", s.handleConfig)
 	s.mux.HandleFunc("/api/summary", s.handleSummary)
-	// Nota: il serving degli asset frontend lo aggiungerai nella fase di deploy prod.
-	//TODO: aggiungere CORS se necessario
+
+	// Serve farm media files
+	if s.mediaPath != "" {
+		mediaFS := http.FileServer(http.Dir(s.mediaPath))
+		s.mux.Handle("/media/", http.StripPrefix("/media/", mediaFS))
+	}
+
+	// Serve static files (frontend built assets)
+	fs := http.FileServer(http.Dir("./www"))
+	s.mux.Handle("/", fs)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	now := s.clk.Now()
+	state := clock.SafetyState{ClockSafe: true}
+	if s.safety != nil {
+		state = s.safety.Check(now)
+	}
 	resp := map[string]any{
-		"status":  "ok",
-		"clock":   "system",
-		"utc_now": s.clk.Now().Format(time.RFC3339),
-		"version": "dev",
+		"status":        "ok",
+		"clock":         "system",
+		"utc_now":       now.Format(time.RFC3339),
+		"version":       "dev",
+		"clock_safe":    state.ClockSafe,
+		"last_seen_utc": state.LastSeenUTC.Format(time.RFC3339),
+		"reason":        state.Reason,
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	// Espone un subset “sicuro” ma utile al FE
 	pub := map[string]any{
 		"farm_id":        s.cfg.FarmID,
 		"name":           s.cfg.Name,
@@ -70,7 +87,6 @@ func (s *Server) handleSummary(w http.ResponseWriter, r *http.Request) {
 		scope = "absolute"
 	}
 
-	// default: ultimi 30 giorni (periodo giornaliero o tick da config)
 	now := s.clk.Now().Truncate(24 * time.Hour)
 	from, to := now.AddDate(0, 0, -30), now
 	var err error

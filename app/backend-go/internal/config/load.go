@@ -105,7 +105,16 @@ func LoadFarmConfig(path string) (FarmConfig, error) {
 	if cfg.ModelParams.SOPFieldsReductionPerHect < 0 || cfg.ModelParams.SOPFieldsReductionPerHect > 1 {
 		return cfg, errors.New("sop_fields_reduction_per_hect deve essere tra 0 e 1")
 	}
-	// Biogas offset: può essere 0; se negativo, è un credito (consentito)
+	// UI defaults
+	if cfg.UI.Language == "" {
+		cfg.UI.Language = "it"
+	}
+	if cfg.UI.Theme == "" {
+		cfg.UI.Theme = "high-contrast"
+	}
+
+	// Features defaults
+	// LedgerEnabled and CarouselEnabled remain as set in JSON (false by default)
 
 	// HeadsCount finale
 	if cfg.HeadsCount <= 0 {

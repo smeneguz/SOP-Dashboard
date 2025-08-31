@@ -12,7 +12,7 @@ type Scope string // "absolute" | "per_head"
 type PeriodResult struct {
 	PeriodStart    time.Time `json:"period_start"`
 	CO2Kg          float64   `json:"co2_kg"`
-	NH3Kg          float64   `json:"nh3_kg"` // TODO: real NH3 requires extra params; currently 0
+	NH3Kg          float64   `json:"nh3_kg"` // TODO: implementare modello NH3 se necessario
 	SavedTotalKg   float64   `json:"saved_total_kg"`
 	EntericSavedKg float64   `json:"enteric_saved_kg"`
 	ManureSavedKg  float64   `json:"manure_saved_kg"`
@@ -39,44 +39,53 @@ type engine struct{}
 
 func NewEngine() Engine { return &engine{} }
 
-// ---- helpers
+// ===== helpers comuni =====
+
+func startOfDayUTC(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+}
+
+func startOfMonthUTC(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC)
+}
 
 func parseAdoptionMonth(s string) (time.Time, error) {
-	// Expect "YYYY-MM", normalize to first day UTC midnight
 	if s == "" {
 		return time.Time{}, errors.New("adoption_month empty")
 	}
-	t, err := time.Parse("2006-01", s)
+	t, err := time.Parse("2006-01", s) // UTC
 	if err != nil {
 		return time.Time{}, err
 	}
-	return time.Date(t.Year(), t.Month(), 1, 0, 0, 0, 0, time.UTC), nil
+	return startOfMonthUTC(t), nil
 }
 
 func seasonalFactor(t time.Time, sea config.Seasonality) float64 {
-	var v float64
 	switch t.Month() {
 	case time.December, time.January, time.February:
-		v = sea.Winter
+		if sea.Winter > 0 {
+			return sea.Winter
+		}
 	case time.March, time.April, time.May:
-		v = sea.Spring
+		if sea.Spring > 0 {
+			return sea.Spring
+		}
 	case time.June, time.July, time.August:
-		v = sea.Summer
-	// September, October, November
-	default:
-		v = sea.Autumn
+		if sea.Summer > 0 {
+			return sea.Summer
+		}
+	default: // Sep, Oct, Nov
+		if sea.Autumn > 0 {
+			return sea.Autumn
+		}
 	}
-	if v <= 0 { // safety fallback if not set in config
-		return 1.0
-	}
-	return v
+	return 1.0
 }
 
 func tickStep(cfg config.FarmConfig) time.Duration {
 	if cfg.Tick.Mode == "days" {
 		return 24 * time.Hour
 	}
-	// default minutes
 	if cfg.Tick.Every <= 0 {
 		return 15 * time.Minute
 	}
@@ -90,7 +99,49 @@ func clampNonNeg(x float64) float64 {
 	return x
 }
 
-// ---- main engine
+// baseline "al giorno" (senza SOP)
+func baselineDailyCO2(d time.Time, cfg config.FarmConfig) float64 {
+	sf := seasonalFactor(d, cfg.ModelParams.Seasonality)
+	enteric := float64(cfg.Inputs.LactatingCows) * cfg.ModelParams.BaselineEntericPerCowPerDay * sf
+	manure := float64(cfg.Inputs.AnimalsProducingManure) * cfg.ModelParams.BaselineManurePerHeadPerDay * sf
+	fields := cfg.Inputs.HectaresChemFertilized * cfg.ModelParams.BaselineFieldsPerHectPerDay * sf
+	return enteric + manure + fields
+}
+
+// after "al giorno" (con SOP)
+func afterDailyCO2(d time.Time, cfg config.FarmConfig) float64 {
+	sf := seasonalFactor(d, cfg.ModelParams.Seasonality)
+
+	entericBase := float64(cfg.Inputs.LactatingCows) * cfg.ModelParams.BaselineEntericPerCowPerDay * sf
+	manureBase := float64(cfg.Inputs.AnimalsProducingManure) * cfg.ModelParams.BaselineManurePerHeadPerDay * sf
+	fieldsBase := cfg.Inputs.HectaresChemFertilized * cfg.ModelParams.BaselineFieldsPerHectPerDay * sf
+
+	entericSaved := float64(cfg.Inputs.HeadsWithSOPStarCow) *
+		cfg.ModelParams.BaselineEntericPerCowPerDay * sf *
+		cfg.ModelParams.SOPEntericReductionPerHead
+
+	manureSaved := 0.0
+	if cfg.Inputs.SlurryTreatmentSOP {
+		manureSaved = manureBase * cfg.ModelParams.SOPManureReduction
+	}
+
+	fieldsSaved := cfg.Inputs.HectaresReducedChemWithSOP *
+		cfg.ModelParams.BaselineFieldsPerHectPerDay * sf *
+		cfg.ModelParams.SOPFieldsReductionPerHect
+
+	biogas := 0.0
+	if cfg.Inputs.Biogas {
+		biogas = cfg.ModelParams.BiogasOffsetPerDay // può essere 0 o negativo
+	}
+
+	totalNow := (entericBase - entericSaved) + (manureBase - manureSaved) + (fieldsBase - fieldsSaved) + biogas
+	if totalNow < 0 {
+		totalNow = 0
+	}
+	return totalNow
+}
+
+// ===== motore =====
 
 func (e *engine) Summary(from, to time.Time, scope Scope, cfg config.FarmConfig) (Summary, error) {
 	if to.Before(from) {
@@ -100,24 +151,22 @@ func (e *engine) Summary(from, to time.Time, scope Scope, cfg config.FarmConfig)
 	if err != nil {
 		return Summary{}, err
 	}
-	step := tickStep(cfg)
 
-	// Build time series
-	series := make([]PeriodResult, 0, 32)
+	// normalizza gli estremi per il rendering della serie
+	step := tickStep(cfg)
+	from = startOfDayUTC(from)
+	to = startOfDayUTC(to)
+
+	series := make([]PeriodResult, 0, 64)
 	for t := from; !t.After(to); t = t.Add(step) {
 		sf := seasonalFactor(t, cfg.ModelParams.Seasonality)
 
-		// ---- Baselines per category (CO2e/day or per tick)
-		entericBase := float64(cfg.Inputs.LactatingCows) *
-			cfg.ModelParams.BaselineEntericPerCowPerDay * sf
+		// baseline per giorno poi scalata per step
+		entericBase := float64(cfg.Inputs.LactatingCows) * cfg.ModelParams.BaselineEntericPerCowPerDay * sf
+		manureBase := float64(cfg.Inputs.AnimalsProducingManure) * cfg.ModelParams.BaselineManurePerHeadPerDay * sf
+		fieldsBase := cfg.Inputs.HectaresChemFertilized * cfg.ModelParams.BaselineFieldsPerHectPerDay * sf
 
-		manureBase := float64(cfg.Inputs.AnimalsProducingManure) *
-			cfg.ModelParams.BaselineManurePerHeadPerDay * sf
-
-		fieldsBase := cfg.Inputs.HectaresChemFertilized *
-			cfg.ModelParams.BaselineFieldsPerHectPerDay * sf
-
-		// scale for minute ticks (if any): baseline defined per DAY
+		// scaling per tick sotto il giorno
 		dayScale := 1.0
 		if step < 24*time.Hour {
 			dayScale = float64(step) / float64(24*time.Hour)
@@ -126,7 +175,7 @@ func (e *engine) Summary(from, to time.Time, scope Scope, cfg config.FarmConfig)
 		manureBase *= dayScale
 		fieldsBase *= dayScale
 
-		// ---- Reductions due to SOP
+		// riduzioni SOP
 		entericSaved := float64(cfg.Inputs.HeadsWithSOPStarCow) *
 			cfg.ModelParams.BaselineEntericPerCowPerDay * sf *
 			cfg.ModelParams.SOPEntericReductionPerHead * dayScale
@@ -140,62 +189,50 @@ func (e *engine) Summary(from, to time.Time, scope Scope, cfg config.FarmConfig)
 			cfg.ModelParams.BaselineFieldsPerHectPerDay * sf *
 			cfg.ModelParams.SOPFieldsReductionPerHect * dayScale
 
-		// ---- Current emissions after SOP
-		entericNow := clampNonNeg(entericBase - entericSaved)
-		manureNow := clampNonNeg(manureBase - manureSaved)
-		fieldsNow := clampNonNeg(fieldsBase - fieldsSaved)
-
 		biogas := 0.0
 		if cfg.Inputs.Biogas {
-			// can be 0 or negative (credit). Scale for tick length.
 			biogas = cfg.ModelParams.BiogasOffsetPerDay * dayScale
 		}
 
-		totalNow := clampNonNeg(entericNow + manureNow + fieldsNow + biogas)
+		totalNow := clampNonNeg((entericBase - entericSaved) + (manureBase - manureSaved) + (fieldsBase - fieldsSaved) + biogas)
 		savedTotal := clampNonNeg(entericSaved + manureSaved + fieldsSaved)
 
 		pr := PeriodResult{
 			PeriodStart:    t,
 			CO2Kg:          totalNow,
-			NH3Kg:          0, // TODO: requires explicit NH3 model/params; keep 0 for now
+			NH3Kg:          0,
 			SavedTotalKg:   savedTotal,
 			EntericSavedKg: entericSaved,
 			ManureSavedKg:  manureSaved,
 			FieldsSavedKg:  fieldsSaved,
 		}
-
-		// per_head normalization (UI convenience)
 		if scope == "per_head" && cfg.HeadsCount > 0 {
 			div := float64(cfg.HeadsCount)
 			pr.CO2Kg /= div
-			// NH3Kg stays 0 unless modeled
 			pr.SavedTotalKg /= div
 			pr.EntericSavedKg /= div
 			pr.ManureSavedKg /= div
 			pr.FieldsSavedKg /= div
 		}
-
 		series = append(series, pr)
 	}
 
-	// ---- KPI computation
+	// ===== KPI: baseline/after SEMPRE a livello "giorno" =====
+	adoptDay := startOfMonthUTC(adopt)
 
-	// Baseline mean over window before adoption (same tick granularity)
-	baseFrom := adopt.AddDate(0, -cfg.Baseline.WindowMonths, 0)
-	baseTo := adopt.Add(-time.Nanosecond)
+	// fallback se non impostato (i test costruiscono cfg a mano)
+	win := cfg.Baseline.WindowMonths
+	if win <= 0 {
+		win = 1
+	}
+
+	baseFrom := adoptDay.AddDate(0, -win, 0) // es. 2025-04-01
+	baseTo := adoptDay.Add(-24 * time.Hour)  // es. 2025-04-30
 
 	var baseSum float64
 	var baseN int
-	for t := baseFrom; !t.After(baseTo); t = t.Add(step) {
-		sf := seasonalFactor(t, cfg.ModelParams.Seasonality)
-		entericBase := float64(cfg.Inputs.LactatingCows) * cfg.ModelParams.BaselineEntericPerCowPerDay * sf
-		manureBase := float64(cfg.Inputs.AnimalsProducingManure) * cfg.ModelParams.BaselineManurePerHeadPerDay * sf
-		fieldsBase := cfg.Inputs.HectaresChemFertilized * cfg.ModelParams.BaselineFieldsPerHectPerDay * sf
-		dayScale := 1.0
-		if step < 24*time.Hour {
-			dayScale = float64(step) / float64(24*time.Hour)
-		}
-		baseSum += (entericBase + manureBase + fieldsBase) * dayScale
+	for d := baseFrom; !d.After(baseTo); d = d.Add(24 * time.Hour) {
+		baseSum += baselineDailyCO2(d, cfg)
 		baseN++
 	}
 	baseMean := 0.0
@@ -203,25 +240,17 @@ func (e *engine) Summary(from, to time.Time, scope Scope, cfg config.FarmConfig)
 		baseMean = baseSum / float64(baseN)
 	}
 
-	// After mean: same count of periods after adoption (or as many as available in series)
-	afterN := baseN
-	if afterN == 0 {
-		afterN = len(series) // fallback
-	}
+	afterFrom := adoptDay
+	afterTo := adoptDay.AddDate(0, 0, baseN-1)
 	var afterSum float64
-	var cnt int
-	for i := range series {
-		if !series[i].PeriodStart.Before(adopt) {
-			afterSum += series[i].CO2Kg
-			cnt++
-			if cnt == afterN {
-				break
-			}
-		}
+	var afterCnt int
+	for d := afterFrom; !d.After(afterTo); d = d.Add(24 * time.Hour) {
+		afterSum += afterDailyCO2(d, cfg)
+		afterCnt++
 	}
 	afterMean := 0.0
-	if cnt > 0 {
-		afterMean = afterSum / float64(cnt)
+	if afterCnt > 0 {
+		afterMean = afterSum / float64(afterCnt)
 	}
 
 	reductionPct := 0.0
@@ -229,11 +258,11 @@ func (e *engine) Summary(from, to time.Time, scope Scope, cfg config.FarmConfig)
 		reductionPct = 100 * (1 - (afterMean / baseMean))
 	}
 
-	// Saved YTD (sum of savedTotal in current year)
-	now := time.Now().UTC()
+	// Saved YTD: somma dei saved nella serie dell'anno corrente (per coerenza con UI)
+	nowUTC := time.Now().UTC()
 	ytd := 0.0
 	for _, pr := range series {
-		if pr.PeriodStart.Year() == now.Year() {
+		if pr.PeriodStart.Year() == nowUTC.Year() {
 			ytd += pr.SavedTotalKg
 		}
 	}

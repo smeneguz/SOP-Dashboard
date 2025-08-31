@@ -1,11 +1,8 @@
+import SimpleKioskPage from './features/kiosk/SimpleKioskPage'
 import './App.css'
-import DashboardPage from './features/dashboard/DashboardPage'
 
 function App() {
-
-  return (
-    <DashboardPage/> 
-  )
+  return <SimpleKioskPage />
 }
 
 export default App
